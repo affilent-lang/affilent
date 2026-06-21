@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 Hotmart session auto-refresher for Railway.
-Runs headlessly using persistent browser_profile stored in Railway volume.
-Refreshes JWT every 36h and pushes session.json to VPS.
+Downloads browser_profile from VPS on startup, refreshes JWT every 36h,
+pushes new session.json back to VPS.
 
 Env vars required:
   VPS_URL       https://vmi3299043.contaboserver.net
   VPS_API_KEY   afl_QwFn3hiqro-PbkGkgmQvdlh3sDAWKdrbNd9ffdRFWuU
-  PROFILE_DIR   /data/browser_profile  (Railway volume mount)
+  REFRESH_INTERVAL_H  36
 """
 
 import asyncio
@@ -24,11 +24,11 @@ from pathlib import Path
 import httpx
 from playwright.async_api import async_playwright
 
-MARKET_URL  = "https://app.hotmart.com/market/search"
-PROFILE_DIR = Path(os.getenv("PROFILE_DIR", "/data/browser_profile"))
+MARKET_URL   = "https://app.hotmart.com/market/search"
+PROFILE_DIR  = Path("/tmp/browser_profile")
 SESSION_FILE = Path("/tmp/session.json")
-VPS_URL     = os.getenv("VPS_URL", "").rstrip("/")
-VPS_API_KEY = os.getenv("VPS_API_KEY", "")
+VPS_URL      = os.getenv("VPS_URL", "").rstrip("/")
+VPS_API_KEY  = os.getenv("VPS_API_KEY", "")
 REFRESH_INTERVAL_H = int(os.getenv("REFRESH_INTERVAL_H", "36"))
 
 
@@ -155,48 +155,51 @@ async def push_to_vps() -> bool:
         return False
 
 
-UPLOAD_KEY = os.getenv("UPLOAD_KEY", "")
+async def download_profile_from_vps() -> bool:
+    """Download browser_profile.tar.gz from VPS and extract to /tmp."""
+    url = f"{VPS_URL}/api/internal/browser-profile"
+    _log(f"Downloading browser_profile from {url}...")
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.get(url, headers={"X-API-Key": VPS_API_KEY})
+        if not resp.is_success:
+            _log(f"Download failed: {resp.status_code}")
+            return False
+        data = resp.content
+        _log(f"Downloaded {len(data)//1024} KB — extracting...")
+        PROFILE_DIR.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            tar.extractall("/tmp")
+        _log(f"Profile extracted to {PROFILE_DIR}")
+        return True
+    except Exception as e:
+        _log(f"Download error: {e}")
+        return False
 
 
-def _start_upload_server():
-    """Tiny HTTP server to receive browser_profile tarball (one-time setup)."""
+def _start_healthcheck_server():
+    """Minimal HTTP server so Railway healthcheck passes."""
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            if self.path != "/upload-profile":
-                self.send_response(404); self.end_headers(); return
-            key = self.headers.get("X-Upload-Key", "")
-            if UPLOAD_KEY and key != UPLOAD_KEY:
-                self.send_response(403); self.end_headers(); return
-            length = int(self.headers.get("Content-Length", 0))
-            data = self.rfile.read(length)
-            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-                tar.extractall(str(PROFILE_DIR.parent))
-            _log(f"Profile extracted to {PROFILE_DIR} ({len(data)//1024}KB received)")
+        def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"ok":true}')
+            self.wfile.write(b'{"status":"ok"}')
         def log_message(self, *args): pass
-
     port = int(os.getenv("PORT", "8080"))
-    server = HTTPServer(("0.0.0.0", port), Handler)
-    _log(f"Upload server listening on :{port}")
-    server.serve_forever()
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
 async def main():
     _log(f"Session refresher started. Interval: {REFRESH_INTERVAL_H}h")
     _log(f"VPS: {VPS_URL}")
-    _log(f"Profile: {PROFILE_DIR}")
 
-    # Start upload server in background thread (for one-time profile upload)
-    t = threading.Thread(target=_start_upload_server, daemon=True)
-    t.start()
+    threading.Thread(target=_start_healthcheck_server, daemon=True).start()
 
-    # Wait a bit so profile can be uploaded before first refresh attempt
-    if not PROFILE_DIR.exists():
-        _log("Profile not found — waiting 60s for upload...")
-        await asyncio.sleep(60)
+    # Download browser_profile from VPS on startup
+    ok = await download_profile_from_vps()
+    if not ok:
+        _log("FATAL: Could not download browser_profile from VPS. Exiting.")
+        return
 
     while True:
         _log("=" * 50)
